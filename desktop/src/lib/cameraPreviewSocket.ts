@@ -20,6 +20,9 @@ export const CAMERA_PREVIEW_FORMAT_RGBA = 0x41424752;
 /** Larger than any camera the app opens (it caps at 1920x1080 and the
  *  preview at 960x540); a frame claiming more is corrupt. */
 const MAX_DIMENSION = 4096;
+/** How long a connected preview may go without a valid frame before treating
+ *  the stream as stalled and reconnecting. */
+export const FRAME_INACTIVITY_TIMEOUT_MS = 5000;
 
 export interface CameraPreviewFrame {
   width: number;
@@ -88,8 +91,29 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
   let disposed = false;
   let socket: CameraPreviewWebSocket | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let inactivityTimer: ReturnType<typeof setTimeout> | null = null;
   let failures = 0;
   let reportedUnavailable = false;
+
+  const clearInactivityTimer = () => {
+    if (inactivityTimer !== null) {
+      clearTimeout(inactivityTimer);
+      inactivityTimer = null;
+    }
+  };
+
+  const closeActiveSocket = (target: CameraPreviewWebSocket | null) => {
+    if (!target) return;
+    if (socket === target) {
+      socket = null;
+    }
+    detach(target);
+    try {
+      target.close();
+    } catch {
+      // Already closed.
+    }
+  };
 
   const reportUnavailable = (reason: string) => {
     if (reportedUnavailable) return;
@@ -98,6 +122,7 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
   };
 
   const scheduleReconnect = () => {
+    clearInactivityTimer();
     if (disposed || timer !== null) return;
     const delay = RECONNECT_DELAYS_MS[Math.min(failures, RECONNECT_DELAYS_MS.length - 1)];
     failures += 1;
@@ -108,6 +133,18 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
       timer = null;
       void open();
     }, delay);
+  };
+
+  const armInactivityTimer = (target: CameraPreviewWebSocket) => {
+    clearInactivityTimer();
+    if (disposed || socket !== target) return;
+    inactivityTimer = setTimeout(() => {
+      inactivityTimer = null;
+      if (disposed || socket !== target) return;
+      closeActiveSocket(target);
+      reportUnavailable("Camera preview stopped receiving frames.");
+      scheduleReconnect();
+    }, FRAME_INACTIVITY_TIMEOUT_MS);
   };
 
   const open = async () => {
@@ -132,10 +169,20 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
     }
     socket = next;
     next.binaryType = "arraybuffer";
+    armInactivityTimer(next);
+
+    next.onopen = () => {
+      if (disposed || socket !== next) return;
+      armInactivityTimer(next);
+    };
+
     next.onmessage = (event) => {
       if (disposed || socket !== next) return;
       const frame = event.data instanceof ArrayBuffer ? parseCameraPreviewFrame(event.data) : null;
       if (!frame) return;
+
+      armInactivityTimer(next);
+
       // A connection that delivers frames is healthy; start the backoff over,
       // and let the next outage be reported again.
       failures = 0;
@@ -145,8 +192,10 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
       }
       connection.onFrame(frame);
     };
+
     const dropped = () => {
       if (socket !== next) return;
+      clearInactivityTimer();
       socket = null;
       detach(next);
       scheduleReconnect();
@@ -159,19 +208,14 @@ export function connectCameraPreview(connection: CameraPreviewConnection): () =>
 
   return () => {
     disposed = true;
+    clearInactivityTimer();
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
     if (socket) {
       const current = socket;
-      socket = null;
-      detach(current);
-      try {
-        current.close();
-      } catch {
-        // Already closed.
-      }
+      closeActiveSocket(current);
     }
   };
 }
